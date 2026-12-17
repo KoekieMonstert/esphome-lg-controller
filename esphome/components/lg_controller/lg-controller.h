@@ -577,6 +577,21 @@ class LgController final : public climate::Climate, public uart::UARTDevice, pub
     uint8_t unit_fan_raw_ = 0xFF;
     climate::ClimateFanMode unit_fan_mapped_ = climate::CLIMATE_FAN_MEDIUM;
 
+    // Jet = LG "Power" fan (code 7), exposed as HA fan mode "focus".
+    // Some units refuse it in some operation modes (C9 byte 3 bit 0x80 is
+    // "Power fan supported in heating"). The unit then answers with another
+    // fan speed. Without this guard the controller accepts that answer, HA
+    // asks for focus again, and the two loop forever. A refusal is
+    // remembered per operation mode until reboot, or until the unit itself
+    // reports fan code 7 in that mode.
+    bool jet_rejected_[8] = {};
+    static uint8_t jet_mode_index_(climate::ClimateMode m) { return static_cast<uint8_t>(m) & 0x7; }
+    bool jet_rejected_for_(climate::ClimateMode m) const { return jet_rejected_[jet_mode_index_(m)]; }
+    bool jet_requested_() const {
+        return !slave_ && this->fan_mode.has_value() &&
+               *this->fan_mode == climate::CLIMATE_FAN_FOCUS;
+    }
+
     optional<uint32_t> sleep_timer_target_millis_{};
     bool active_reservation_ = false;
     // V1.8: Sleep is an independent, Master-authoritative reservation.
@@ -1180,6 +1195,22 @@ public:
             ESP_LOGW(TAG, "SLAVE LISTEN ONLY: ignoring HA climate command");
             return;
         }
+        const climate::ClimateMode jet_target_mode =
+            call.get_mode().has_value() ? *call.get_mode() : this->mode;
+        const bool jet_blocked = !slave_ && call.get_fan_mode().has_value() &&
+            *call.get_fan_mode() == climate::CLIMATE_FAN_FOCUS &&
+            jet_rejected_for_(jet_target_mode);
+        if (jet_blocked) {
+            ESP_LOGW(TAG, "Jet: ignoring fan mode focus, the unit refused fan code 7 in %s mode "
+                     "(cleared on reboot or when the unit reports Jet itself)",
+                     LOG_STR_ARG(climate::climate_mode_to_string(jet_target_mode)));
+            if (!call.get_mode().has_value() && !call.get_target_temperature().has_value() &&
+                !call.get_swing_mode().has_value()) {
+                // Report the unchanged state so HA drops its optimistic value.
+                this->publish_state();
+                return;
+            }
+        }
         if (call.get_mode().has_value()) {
             this->mode = *call.get_mode();
             operation_mode_changed_ = true;
@@ -1211,7 +1242,7 @@ public:
             this->target_temperature = get_roundtrip_target_temperature
                 (*call.get_target_temperature());
         }
-        if (call.get_fan_mode().has_value()) {
+        if (call.get_fan_mode().has_value() && !jet_blocked) {
             this->fan_mode = *call.get_fan_mode();
             unit_fan_raw_ = 0xFF;
         }
@@ -1221,7 +1252,7 @@ public:
         if (slave_) {
             // Only request confirmation for fields the user actually changed.
             if (call.get_mode().has_value()) slave_mask_1_ |= 0x1E; // power + mode
-            if (call.get_fan_mode().has_value()) slave_mask_1_ |= 0xE0;
+            if (call.get_fan_mode().has_value() && !jet_blocked) slave_mask_1_ |= 0xE0;
             if (call.get_target_temperature().has_value()) {
                 slave_mask_5_ |= 0x01; // half-degree part
                 slave_mask_6_ |= 0x0F; // whole-degree setpoint
@@ -2174,6 +2205,11 @@ private:
                 ESP_LOGE(TAG, "unknown swing mode");
                 break;
         }
+        if (jet_requested_()) {
+            // Jet drives the vanes itself on LG wall units; request it with
+            // swing off. HA's swing mode is kept and sent again once Jet ends.
+            b &= ~(0x40 | 0x80);
+        }
         send_buf_[2] = b;
 
         // Byte 3.
@@ -3047,6 +3083,18 @@ private:
         bool new_purifier = buffer[2] & 0x4;
         bool new_active_reservation = buffer[3] & 0x10;
 
+        const bool jet_was_requested = jet_requested_();
+        if (!slave_ && fan_val == 7 && jet_rejected_for_(new_mode)) {
+            jet_rejected_[jet_mode_index_(new_mode)] = false;
+            ESP_LOGI(TAG, "Jet: unit reports fan code 7 in %s mode, Jet allowed again",
+                     LOG_STR_ARG(climate::climate_mode_to_string(new_mode)));
+        }
+        if (jet_was_requested && (buffer[2] & 0xC0) == 0) {
+            // We cleared the swing bits ourselves for Jet; don't take that
+            // as the user turning swing off.
+            new_swing_mode = this->swing_mode;
+        }
+
         // Make all the changes if changes are allowed.
         bool mode_changed = this->mode != new_mode;
         bool fan_mode_changed = this->fan_mode != new_fan_mode;
@@ -3092,6 +3140,17 @@ private:
                              "%d times", repeated_status_count_);
                 }
 
+                if (jet_was_requested && fan_val != 7 && !waiting_for_first_status &&
+                    new_mode == this->mode && new_mode != climate::CLIMATE_MODE_OFF) {
+                    jet_rejected_[jet_mode_index_(new_mode)] = true;
+                    ESP_LOGW(TAG, "Jet: unit refused fan code 7 in %s mode and runs fan code %u; "
+                             "accepting that and ignoring further Jet requests in this mode",
+                             LOG_STR_ARG(climate::climate_mode_to_string(new_mode)), unsigned(fan_val));
+                    // Send the accepted state once with the changed bit, which
+                    // restores the swing bits cleared for the Jet attempt.
+                    user_changed_settings_ = true;
+                    pending_status_change_ = true;
+                }
                 this->mode = new_mode;
                 this->fan_mode = new_fan_mode;
                 if (fan_val == 5 || fan_val == 6) {
@@ -3278,6 +3337,9 @@ private:
                 "Indoor C9 comfort capability", value, buffer);
         }
 
+        ESP_LOGI(TAG, "LG capabilities C9: byte3=%02X (Power fan %s, Power fan in heating %s)",
+                 unsigned(buffer[3]), (buffer[3] & 0x02) ? "yes" : "no",
+                 (buffer[3] & 0x80) ? "yes" : "no");
         const auto result = capability_refresh_.observe(buffer, nvs_storage_.capabilities_message);
         if (result == LgCapabilityRefresh::Result::WAITING_FOR_REPEAT) {
             ESP_LOGV(TAG, "LG capabilities: candidate C9 received; awaiting matching repeat");
